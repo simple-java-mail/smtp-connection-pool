@@ -3,6 +3,15 @@ https://github.com/simple-java-mail/smtp-connection-pool
 
 RELEASE NOTES SMTP Connection Pool
 
+v5.0.0 (13 December 2026)
+
+- #40: Observe SMTP cluster capacity without opening connections. Select among eligible Sessions with room and keep existing selections pinned.
+- Uses Clustered Object Pool 5.0.0 and Generic Object Pool 2.7.0. Cluster-wide selection can wait when all eligible pools are full.
+  Custom strategies receive the available members. Override cycleAvailable to inspect full membership.
+- Publishes the core pool, Jakarta Mail provider and Camel adapter at one version. The core pool and provider
+  support Java 8. The Camel adapter requires Java 17.
+
+
 v4.5.0 (5 November 2026)
 
 - #39: Bind an optional OAuth token supplier directly to a Session's pool registration, with either cluster-default sizing

@@ -22,6 +22,14 @@ public final class SmtpTransportSelection {
         this.selected = selected;
     }
 
+    /**
+     * Can this pool lend an idle transport or start opening one? The check applies to the original registration.
+     * Another caller can take the available place before you claim it.
+     */
+    public boolean hasCapacity() {
+        return selected.hasCapacity();
+    }
+
     /** Returns the selected pool's Session without creating or connecting a transport. */
     @NotNull
     public Session getSession() {

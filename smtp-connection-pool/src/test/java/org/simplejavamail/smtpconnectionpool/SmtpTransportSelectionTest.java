@@ -61,6 +61,28 @@ class SmtpTransportSelectionTest {
     }
 
     @Test
+    void capacityObservationNeverConnectsOrAdvancesSelection() throws Exception {
+        final Session first = registerSession();
+        final Session second = registerSession();
+        final AtomicInteger signals = new AtomicInteger();
+        try (AutoCloseable ignored = pool.onCapacityChange("cluster", signals::incrementAndGet)) {
+            assertEquals(true, pool.hasCapacity("cluster"));
+            assertEquals(0, creations.get());
+            final SmtpTransportSelection pinned = pool.selectTransportFromCluster("cluster");
+            assertSame(first, pinned.getSession());
+            try (SmtpTransportLease held = pinned.claimTransport()) {
+                assertEquals(false, pinned.hasCapacity());
+                assertEquals(true, pool.hasCapacity("cluster"));
+                assertSame(second, pool.selectTransportFromCluster("cluster").getSession());
+                assertSame(second, pool.selectTransportFromCluster("cluster").getSession());
+                assertEquals(1, creations.get());
+            }
+            assertEquals(true, pinned.hasCapacity());
+            assertEquals(1, signals.get());
+        }
+    }
+
+    @Test
     void selectsSessionsWithoutCreatingTransportsAndClaimsInAnyOrder() throws Exception {
         final Session first = registerSession();
         final Session second = registerSession();

@@ -96,7 +96,7 @@ The provider module lets Jakarta Mail, Spring, and Camel obtain pooled `Transpor
 <dependency>
     <groupId>org.simplejavamail</groupId>
     <artifactId>smtp-connection-pool</artifactId>
-    <version>4.5.0</version>
+    <version>5.0.0</version>
 </dependency>
 ```
 
@@ -288,7 +288,7 @@ Add the provider plus a physical Jakarta Mail implementation:
 <dependency>
     <groupId>org.simplejavamail</groupId>
     <artifactId>smtp-connection-pool-jakarta-provider</artifactId>
-    <version>4.5.0</version>
+    <version>5.0.0</version>
 </dependency>
 <dependency>
     <groupId>org.eclipse.angus</groupId>
@@ -326,7 +326,7 @@ Spring uses the same provider by configuring `JavaMailSenderImpl` with protocol 
 <dependency>
     <groupId>org.simplejavamail</groupId>
     <artifactId>smtp-connection-pool-camel</artifactId>
-    <version>4.5.0</version>
+    <version>5.0.0</version>
 </dependency>
 ```
 
@@ -345,13 +345,24 @@ Build the complete project with JDK 21 and Maven. The original pool and Jakarta 
 mvn clean verify
 ```
 
-Verification runs all module tests, the real-server demo smoke tests, SpotBugs, Javadocs, and a checksum-pinned japicmp comparison with the preceding published `4.4.1` library. CircleCI also compiles and tests the original pool plus Jakarta provider on an actual JDK 8. Its JDK 21 release job versions and publishes all public modules together while leaving out the demo.
+Verification runs all module tests, the real-server demo smoke tests, SpotBugs, Javadocs, and a checksum-pinned japicmp comparison with the preceding published `4.5.0` library. CircleCI also compiles and tests the original pool plus Jakarta provider on an actual JDK 8. Its JDK 21 release job versions and publishes all public modules together while leaving out the demo.
 
 ## Related custom transports
 
 [Simple Java Mail #699](https://github.com/bbottema/simple-java-mail/issues/699) may produce a faster physical transport. If it implements Jakarta Mail's synchronous `Transport` contract with one reusable physical session per instance, it can be selected beneath these paths just like Angus. If it instead uses Simple Java Mail's `CustomMailer`, it owns its own lifecycle and must not be stacked on this pool.
 
 ## Current release
+
+`5.0.0` (13 December 2026) adds [SMTP cluster capacity checks and subscriptions](#waiting-for-smtp-capacity) so an
+external dispatcher can wait for room before taking another job. [#40](https://github.com/simple-java-mail/smtp-connection-pool/issues/40)
+
+Cluster-wide selection and claims now choose among eligible pools with room. If all eligible pools are busy, selection
+can wait within its budget. Custom balancers that need full membership can override `cycleAvailable`. Addressed claims
+and claims through an existing selection retain their original registration. See [the upgrade guidance](#waiting-for-smtp-capacity).
+
+This release uses [Clustered Object Pool 5.0.0](https://github.com/bbottema/clustered-object-pool/releases/tag/5.0.0) and
+[Generic Object Pool 2.7.0](https://github.com/bbottema/generic-object-pool/releases/tag/2.7.0). The core pool and Jakarta Mail
+provider support Java 8. The Camel adapter requires Java 17.
 
 `4.5.0` (5 November 2026) adds explicit per-registration OAuth suppliers under [#39](https://github.com/simple-java-mail/smtp-connection-pool/issues/39).
 Existing APIs and property-based callers remain supported; no public authentication-strategy object or new Session is required.
@@ -375,6 +386,35 @@ Existing APIs and property-based callers remain supported; no public authenticat
 
 Older releases are recorded in [RELEASE.txt](RELEASE.txt).
 
+## Waiting for SMTP capacity
+
+An outbox can wait for room before fetching the next message. An idle transport counts, and so does room to open
+a connection. A pool that keeps zero connections warm can accept work immediately. The first send still has to connect.
+
+```java
+try (CapacitySubscription changes = pool.onCapacityChange(clusterKey, dispatcher::wakeUp)) {
+    if (pool.hasCapacity(clusterKey)) {
+        dispatcher.wakeUp();
+    }
+    dispatcher.runUntilStopped();
+}
+```
+
+Keep the wake-up function quick and recheck when your dispatcher runs. A check leaves the connections available
+to other borrowers. A returned `SmtpTransportSelection` stays with its original Session, and its `hasCapacity()`
+checks that registration.
+
+Combined claims and cluster-wide selection prefer eligible Sessions with room. When every eligible pool is busy,
+they wait for capacity within the configured budget. If you have a custom load balancer that needs to know which
+Session is the primary even while it is full, use `cycleAvailable(members, available)` to see the full membership
+alongside the Sessions with room. See [Clustered Object Pool 5.0.0](https://github.com/bbottema/clustered-object-pool/releases/tag/5.0.0).
+
+Use `selectTransportCandidates(clusterKey, options, eligible)` to choose where to start when some Sessions are
+temporarily ineligible. For example, prefer a relay whose application-managed cooldown has ended. The predicate
+applies to the first choice, and the list still contains every captured registration. If none qualify, the list
+is returned without advancing load balancing. Check eligibility before trying another candidate.
+See [#40](https://github.com/simple-java-mail/smtp-connection-pool/issues/40).
+
 ## Selecting a destination before borrowing
 
 Usually, `claimTransportFromCluster(...)` selects an SMTP destination and borrows a connection in one call. Separate those steps
@@ -393,14 +433,15 @@ try (SmtpTransportLease lease = selected.claimTransport(claimOptions)) {
 }
 ```
 
-Pools must already be registered. Selection delegates to the configured cluster load balancer and does not open a connection. The later
-claim uses that same registration without selecting again. Retiring it makes a retained selection fail, even if another pool is registered
-for the same Session. `selectTransport(resourceKey, claimOptions)` provides the addressed variant.
+Register the pools before selecting. The load balancer chooses among pools with room and waits if they are all busy.
+Selection opens no connection. The later claim uses the same registration. If it has been retired, the claim fails even
+when another pool has been registered for the same Session. Use `selectTransport(resourceKey, claimOptions)` to select
+a particular registration.
 
 Selection and acquisition have separate timeout budgets, both capped by the configured cluster timeout. Pass the remaining application
 deadline when claiming if intervening application work must count toward a total deadline. A selection is not a lease and needs no cleanup;
-it holds neither capacity nor a live-connection guarantee. Existing combined claim methods retain their behavior.
-If you are ready to borrow immediately, keep using the combined claim method.
+it holds neither capacity nor a live-connection guarantee. If you are ready to borrow immediately, the combined claim
+can reconsider another pool when a competing borrower takes the available connection first.
 See [#35](https://github.com/simple-java-mail/smtp-connection-pool/issues/35).
 
 ## Considering another SMTP destination
@@ -432,9 +473,10 @@ Do not treat every acquisition failure as an outage. A healthy pool can simply b
 deciding whether it is safe to retry the email is a separate application responsibility: losing a reply does not prove that
 the server rejected the message.
 
-The immutable list contains each captured registration once, starting with normal cluster load balancing. Alternatives
-use the same strategy without advancing other callers' shared selection position for each possible fallback. Later
-registrations do not appear in this list. A retired selection fails rather than redirecting to a replacement registration.
+The immutable list contains each captured registration once. The load balancer chooses the first from pools with room.
+Available alternatives come before busy ones. Ordering those alternatives leaves the shared load-balancing position
+alone. Later registrations stay outside this list. A claim through a retired selection fails even if the same key
+has been registered again.
 Selections reserve no capacity and need no closing. Each claim has its own budget, capped by the cluster timeout; pass
 the remaining application budget if the complete operation must fit one deadline.
 

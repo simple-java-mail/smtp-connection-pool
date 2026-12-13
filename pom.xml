@@ -37,15 +37,15 @@
 		<license.owner.email>benny@bennybottema.com</license.owner.email>
 		<jakarta-mail.version>2.1.3</jakarta-mail.version>
 		<jakarta-activation.version>2.1.4</jakarta-activation.version>
-		<clustered-object-pool.version>4.3.0</clustered-object-pool.version>
+		<clustered-object-pool.version>5.0.0</clustered-object-pool.version>
 		<angus-mail.version>2.0.5</angus-mail.version>
 		<spring.version>6.2.19</spring.version>
 		<camel.version>4.22.0</camel.version>
 		<simple-java-mail.version>9.3.0</simple-java-mail.version>
 		<subethasmtp.version>7.2.2</subethasmtp.version>
 		<jspecify.version>1.0.0</jspecify.version>
-		<core.compatibility.version>4.4.1</core.compatibility.version>
-		<core.compatibility.sha256>c7a96b335a5381d365db426b1a96a144c4171d95a9a794991e420286f79133e5</core.compatibility.sha256>
+		<core.compatibility.version>4.5.0</core.compatibility.version>
+		<core.compatibility.sha256>52317573be2971087bc95d49ae72366bc9b655f176592561972c1e80f9f5e97d</core.compatibility.sha256>
 	</properties>
 
 	<scm>

@@ -35,6 +35,13 @@ public final class JpmsPoolConsumer {
 		return SmtpPoolProperties.PROTOCOL;
 	}
 
+	/** The producer can listen and recheck using only public contracts on the module path. */
+	public static boolean observe(final SmtpConnectionPoolClustered<String> pool, final Runnable wake) {
+		try (var subscription = pool.onCapacityChange("cluster", wake)) {
+			return pool.hasCapacity("cluster", session -> true);
+		}
+	}
+
 	/** Compiles the separate selection/acquisition route against only exported public types. The caller owns the pool. */
 	public static Session selectAndClaim(final SmtpConnectionPoolClustered<String> pool, final ClaimOptions options) throws InterruptedException {
 		final SmtpTransportSelection selected = pool.selectTransportFromCluster("cluster", options);

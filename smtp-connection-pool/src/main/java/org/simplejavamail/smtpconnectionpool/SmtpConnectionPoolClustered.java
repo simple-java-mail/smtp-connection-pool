@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.function.Supplier;
+import java.util.function.Predicate;
 
 import static org.simplejavamail.smtpconnectionpool.SmtpTransportLease.leaseOrThrow;
 
@@ -83,7 +84,8 @@ public class SmtpConnectionPoolClustered<ClusterKey> extends ResourceClusters<Cl
     }
 
     /**
-     * Claims one transport exclusively using this pool's cluster load-balancing strategy.
+     * Borrows a transport using the cluster's load balancer to pick a pool with room. When they are all busy,
+     * the claim can wait for any member within the configured timeout.
      */
     public SmtpTransportLease claimTransportFromCluster(final ClusterKey clusterKey) throws InterruptedException {
         return leaseOrThrow(claimResourceFromCluster(clusterKey));
@@ -101,8 +103,8 @@ public class SmtpConnectionPoolClustered<ClusterKey> extends ResourceClusters<Cl
     }
 
     /**
-     * Cluster-selected counterpart of {@link #claimTransport(ResourceKey, ClaimOptions)}. The same running budget
-     * includes strategy selection, registration, waiting and connection preparation; no failover is added.
+     * Borrows a transport from a cluster pool with room. One budget covers registration, load balancing, waiting for
+     * any eligible pool and preparing the connection.
      *
      * @since 4.1.0
      */
@@ -112,8 +114,8 @@ public class SmtpConnectionPoolClustered<ClusterKey> extends ResourceClusters<Cl
     }
 
     /**
-     * Selects which registered SMTP destination will supply a connection, using the cluster's load balancer without
-     * borrowing or opening a connection yet.
+     * Picks a registered SMTP destination with room to borrow or open a connection. If every pool is busy, selection
+     * can wait within the cluster timeout. The selection itself opens or borrows no connection.
      *
      * <p>Use this when your application needs to inspect {@link SmtpTransportSelection#getSession() the selected Session}
      * before doing other work. For example, an application that limits how many emails it sends through each SMTP server
@@ -135,8 +137,9 @@ public class SmtpConnectionPoolClustered<ClusterKey> extends ResourceClusters<Cl
      * For example, you can inspect each selected Session and decide whether to try another server after a connection
      * failure. This method does not try the servers or resend emails for you.
      * <p>
-     * The immutable list contains each current registration once. The first destination follows normal cluster
-     * selection; alternatives use the same load-balancing strategy without advancing other callers' shared position.
+     * The immutable list contains each current registration once. The load balancer chooses the first from pools
+     * with room. If all pools are busy, selection can wait within the supplied budget. Other available destinations
+     * precede busy ones without advancing the shared load-balancing position.
      * Later registrations do not enter this list, and retiring a registration makes its later claims fail rather
      * than silently use a replacement.
      * <p>
@@ -155,7 +158,27 @@ public class SmtpConnectionPoolClustered<ClusterKey> extends ResourceClusters<Cl
      */
     public List<SmtpTransportSelection> selectTransportCandidates(final ClusterKey clusterKey, final ClaimOptions options)
             throws InterruptedException {
-        final List<ResourcePoolSelection<Session, SessionTransport>> candidates = selectPoolCandidates(clusterKey, options);
+        return selectTransportCandidates(clusterKey, options, session -> true);
+    }
+
+    /**
+     * Choose where to start when some SMTP destinations are temporarily ineligible. For example, prefer a relay
+     * whose application-managed cooldown has ended.
+     * <p>
+     * The predicate applies to the first choice. If all eligible pools are busy, selection waits within the supplied
+     * budget. The returned list still contains every captured registration. If the predicate excludes them all,
+     * selection returns that list without waiting or advancing the load balancer.
+     *
+     * @param clusterKey the cluster whose registered SMTP destinations should be considered
+     * @param options cancellation and timeout controls for selection
+     * @param eligible which Sessions can be considered for the first choice. Keep this check quick and side-effect free.
+     * @return the captured registrations as an immutable list
+     * @throws IllegalStateException if selection times out or the cluster has no registered pool
+     * @throws InterruptedException if selection is interrupted
+     */
+    public List<SmtpTransportSelection> selectTransportCandidates(final ClusterKey clusterKey, final ClaimOptions options,
+            final Predicate<Session> eligible) throws InterruptedException {
+        final List<ResourcePoolSelection<Session, SessionTransport>> candidates = selectPoolCandidates(clusterKey, options, eligible);
         if (candidates == null) {
             throw new IllegalStateException("Timed out selecting SMTP destinations; no connection was borrowed");
         }

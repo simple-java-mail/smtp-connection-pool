@@ -100,8 +100,9 @@ public class SmtpConnectionPool extends ResourceClusters<Session, Session, Sessi
     }
 
     /**
-     * Claims with optional pending-acquisition cancellation and one total budget, also limited by the configured
-     * cluster timeout. Cancellation throws {@link java.util.concurrent.CancellationException}; timeout throws
+     * Claims with optional pending-acquisition cancellation and one total budget, also limited by any positive
+     * cluster timeout. A zero cluster wait lets an available connection open or be checked within the caller's
+     * budget. Cancellation throws {@link java.util.concurrent.CancellationException}. Timeout throws
      * {@link IllegalStateException}, as with the original route. A running provider or credential callback must
      * return cooperatively unless explicit transport cancellation support can abort it.
      * Acquisition control ends at handoff; it cannot revoke the returned lease.

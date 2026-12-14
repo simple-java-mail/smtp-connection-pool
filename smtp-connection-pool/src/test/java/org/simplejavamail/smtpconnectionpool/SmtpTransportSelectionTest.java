@@ -5,6 +5,7 @@ import org.bbottema.clusteredobjectpool.core.api.ResourceKey.ResourceClusterAndP
 import org.bbottema.genericobjectpool.ClaimControl;
 import org.bbottema.genericobjectpool.ClaimOptions;
 import org.bbottema.genericobjectpool.AllocationContext;
+import org.bbottema.genericobjectpool.util.Timeout;
 import jakarta.mail.Transport;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -24,6 +25,51 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class SmtpTransportSelectionTest {
+
+    @Test
+    void zeroClusterWaitStillAllowsOneConnectionAttemptAndImmediateReuse() throws Exception {
+        final SmtpClusterConfig<String> config = SmtpClaimCancellationTest.configuration(true);
+        config.getConfigBuilder().claimTimeout(new Timeout(0, SECONDS));
+        final SmtpConnectionPoolClustered<String> immediate = new SmtpConnectionPoolClustered<>(config);
+        final AtomicInteger waits = new AtomicInteger();
+        final ClaimOptions options = ClaimOptions.withTimeout(2, SECONDS).onCapacityWait(waits::incrementAndGet);
+        try {
+            final Session session = registerSession(immediate);
+            final SmtpTransportSelection selected = immediate.selectTransportFromCluster("cluster", options);
+            try (SmtpTransportLease held = selected.claimTransportWithContext(options.start())) {
+                assertSame(session, held.getSession());
+                assertThrows(IllegalStateException.class, () -> selected.claimTransport(options));
+                final String timeout = "Timed out waiting for an available SMTP transport during destination selection. No connection was borrowed.";
+                assertEquals(timeout, assertThrows(IllegalStateException.class,
+                        () -> immediate.selectTransportFromCluster("cluster", options)).getMessage());
+                assertEquals(timeout, assertThrows(IllegalStateException.class,
+                        () -> immediate.selectTransportCandidates("cluster", options)).getMessage());
+                assertThrows(IllegalStateException.class, () -> immediate.claimTransportFromCluster("cluster", options));
+                assertEquals(0, waits.get());
+            }
+            try (SmtpTransportLease reused = immediate.claimTransportFromCluster("cluster", options)) {
+                assertSame(session, reused.getSession());
+            }
+            assertEquals(1, creations.get());
+        } finally {
+            immediate.shutDown().get(5, SECONDS);
+        }
+    }
+
+    @Test
+    void selectOnePermittedSessionAndRejectAStaleRegistration() throws Exception {
+        final Session first = registerSession();
+        final Session second = registerSession();
+        final ClaimOptions options = ClaimOptions.withTimeout(1, SECONDS);
+        final SmtpTransportSelection selected = pool.selectTransportFromCluster("cluster", options, session -> session != first);
+        assertSame(second, selected.getSession());
+        assertEquals(true, selected.isCurrent());
+        pool.shutdownPool(second).get(5, SECONDS);
+        pool.registerResourcePool(new ResourceClusterAndPoolKey<>("cluster", second));
+        assertEquals(false, selected.isCurrent());
+        assertThrows(IllegalStateException.class, () -> pool.selectTransportFromCluster("cluster", options, session -> false));
+        assertEquals(0, creations.get());
+    }
 
     @Test
     void startedContextReachesPhysicalSetupWithTheSameIdentity() throws Exception {
@@ -151,13 +197,17 @@ class SmtpTransportSelectionTest {
     }
 
     private Session registerSession() throws Exception {
+        return registerSession(pool);
+    }
+
+    private Session registerSession(final SmtpConnectionPoolClustered<String> cluster) throws Exception {
         final Session session = mock(Session.class);
         when(session.getProperties()).thenReturn(new Properties());
         when(session.getTransport()).thenAnswer(ignored -> {
             creations.incrementAndGet();
             return new AbortableTestTransport(session);
         });
-        pool.registerResourcePool(new ResourceClusterAndPoolKey<>("cluster", session));
+        cluster.registerResourcePool(new ResourceClusterAndPoolKey<>("cluster", session));
         return session;
     }
 }

@@ -96,7 +96,7 @@ The provider module lets Jakarta Mail, Spring, and Camel obtain pooled `Transpor
 <dependency>
     <groupId>org.simplejavamail</groupId>
     <artifactId>smtp-connection-pool</artifactId>
-    <version>5.0.0</version>
+    <version>5.1.0</version>
 </dependency>
 ```
 
@@ -151,8 +151,10 @@ claim throws `CancellationException`; budget expiry throws `IllegalStateExceptio
 timeout result. Thread interruption remains `InterruptedException`. The same options work with clustered keyed and
 load-balanced claims.
 
-The budget starts before registration and selection, includes waiting and connection preparation, and is capped by the
-configured cluster timeout. It is cooperative, not a hard socket deadline: a running credential supplier, authenticator,
+The budget starts before registration and selection, includes waiting and connection preparation, and is capped by a
+positive cluster timeout. A zero cluster timeout tries once for a place, leaving the caller's budget available to open
+or validate the connection. A total budget of `ClaimOptions.withTimeout(0, SECONDS)` expires before connection setup begins.
+The deadline is cooperative. A running credential supplier, authenticator,
 DNS lookup or unsupported provider operation must return before the claim can settle. Late transports are disposed,
 not handed out. Keep provider connection/read/write timeouts configured as well.
 
@@ -288,7 +290,7 @@ Add the provider plus a physical Jakarta Mail implementation:
 <dependency>
     <groupId>org.simplejavamail</groupId>
     <artifactId>smtp-connection-pool-jakarta-provider</artifactId>
-    <version>5.0.0</version>
+    <version>5.1.0</version>
 </dependency>
 <dependency>
     <groupId>org.eclipse.angus</groupId>
@@ -326,7 +328,7 @@ Spring uses the same provider by configuring `JavaMailSenderImpl` with protocol 
 <dependency>
     <groupId>org.simplejavamail</groupId>
     <artifactId>smtp-connection-pool-camel</artifactId>
-    <version>5.0.0</version>
+    <version>5.1.0</version>
 </dependency>
 ```
 
@@ -353,38 +355,12 @@ Verification runs all module tests, the real-server demo smoke tests, SpotBugs, 
 
 ## Current release
 
-`5.0.0` (13 December 2026) adds [SMTP cluster capacity checks and subscriptions](#waiting-for-smtp-capacity) so an
-external dispatcher can wait for room before taking another job. [#40](https://github.com/simple-java-mail/smtp-connection-pool/issues/40)
+`5.1.0` (14 December 2026)
 
-Cluster-wide selection and claims now choose among eligible pools with room. If all eligible pools are busy, selection
-can wait within its budget. Custom balancers that need full membership can override `cycleAvailable`. Addressed claims
-and claims through an existing selection retain their original registration. See [the upgrade guidance](#waiting-for-smtp-capacity).
+- [#42](https://github.com/simple-java-mail/smtp-connection-pool/issues/42) lets applications filter a single SMTP destination, wake selectors when relay eligibility changes and check whether a captured registration is still current.
+- Zero pool wait permits immediate acquisition when room is available. The caller's deadline still governs connection setup. Uses [Clustered Object Pool 5.1.0](https://github.com/bbottema/clustered-object-pool/releases/tag/5.1.0) and Generic Object Pool 2.8.0. Core and Jakarta Mail provider retain Java 8 support.
 
-This release uses [Clustered Object Pool 5.0.0](https://github.com/bbottema/clustered-object-pool/releases/tag/5.0.0) and
-[Generic Object Pool 2.7.0](https://github.com/bbottema/generic-object-pool/releases/tag/2.7.0). The core pool and Jakarta Mail
-provider support Java 8. The Camel adapter requires Java 17.
-
-`4.5.0` (5 November 2026) adds explicit per-registration OAuth suppliers under [#39](https://github.com/simple-java-mail/smtp-connection-pool/issues/39).
-Existing APIs and property-based callers remain supported; no public authentication-strategy object or new Session is required.
-
-`4.4.1` (5 November 2026)
-
-- [#38](https://github.com/simple-java-mail/smtp-connection-pool/issues/38): preserve the selected provider's username resolution for OAuth connections, including SMTPS Sessions that retain a different SMTP username. Fixed tokens and connection-time suppliers retain ordinary username fallback without rewriting the Session.
-- Existing public APIs, Java baselines, module names and provider/Camel configuration remain supported.
-- Central release packaging excludes Maven 3.10 local repository metadata while retaining the parent and all three library modules.
-
-`4.4.0` (12 October 2026)
-
-- [#37](https://github.com/simple-java-mail/smtp-connection-pool/issues/37): list the SMTP destinations your application can consider, distinguish failures while opening a connection, and observe connection attempts or pause automatic connection top-up. These direct-pool APIs do not retry emails or add a health-check service. The examples below explain how to use them independently of Simple Java Mail.
-- Carry an already-started acquisition through `claimTransportWithContext(...)`. Its identity reaches the connection observer, so overlapping callers and background creation can be distinguished without thread-local state.
-- Uses Clustered Object Pool 4.3.0 and Generic Object Pool 2.6.0. Existing acquisition APIs, Java baselines, module names and provider/Camel configuration remain supported.
-
-`4.3.0` (1 October 2026)
-
-- [#35](https://github.com/simple-java-mail/smtp-connection-pool/issues/35): select an SMTP destination, finish application work that depends on its Session, then borrow a connection from that same registration. No connection is held during the intervening work.
-- Uses `clustered-object-pool 4.2.0` for registered-pool selection ([upstream #29](https://github.com/bbottema/clustered-object-pool/issues/29)). Existing combined claim methods, cancellation controls, lease handling, Java baselines and module names remain supported. No changes are needed for the Jakarta Mail provider, Spring or Camel integrations.
-
-Older releases are recorded in [RELEASE.txt](RELEASE.txt).
+See [the release history](RELEASE.txt) for earlier releases.
 
 ## Waiting for SMTP capacity
 
@@ -407,13 +383,37 @@ checks that registration.
 Combined claims and cluster-wide selection prefer eligible Sessions with room. When every eligible pool is busy,
 they wait for capacity within the configured budget. If you have a custom load balancer that needs to know which
 Session is the primary even while it is full, use `cycleAvailable(members, available)` to see the full membership
-alongside the Sessions with room. See [Clustered Object Pool 5.0.0](https://github.com/bbottema/clustered-object-pool/releases/tag/5.0.0).
+alongside the Sessions with room. See [Clustered Object Pool 5.1.0](https://github.com/bbottema/clustered-object-pool/releases/tag/5.1.0).
 
 Use `selectTransportCandidates(clusterKey, options, eligible)` to choose where to start when some Sessions are
 temporarily ineligible. For example, prefer a relay whose application-managed cooldown has ended. The predicate
 applies to the first choice, and the list still contains every captured registration. If none qualify, the list
 is returned without advancing load balancing. Check eligibility before trying another candidate.
 See [#40](https://github.com/simple-java-mail/smtp-connection-pool/issues/40).
+
+If you only need one destination, `selectTransportFromCluster(clusterKey, options, eligible)` applies the same
+filter to the choice. It throws `IllegalStateException` if no registered Session qualifies. For example, one relay
+may be temporarily offline while the others are busy. You can let waiting callers consider the relay as soon
+as it is back in service.
+
+```java
+Set<Session> offline = ConcurrentHashMap.newKeySet();
+offline.add(relay);
+Runnable reconsider = pool.eligibilitySignal(clusterId);
+
+// In your sending worker
+SmtpTransportSelection selected = pool.selectTransportFromCluster(
+    clusterId, claimOptions, session -> !offline.contains(session));
+
+// In the thread managing relay availability
+offline.remove(relay);
+reconsider.run();
+```
+
+Obtain the signal after registering the cluster and before starting selection. Calling it wakes both single
+and candidate-list selectors to check their own filters again within the original time limit. If the application
+removes and recreates the cluster, capture a new signal. Use `selected.isCurrent()` when looking up settings by
+Session to detect retired registrations. Retirement can still happen before you borrow the connection.
 
 ## Selecting a destination before borrowing
 
@@ -438,7 +438,7 @@ Selection opens no connection. The later claim uses the same registration. If it
 when another pool has been registered for the same Session. Use `selectTransport(resourceKey, claimOptions)` to select
 a particular registration.
 
-Selection and acquisition have separate timeout budgets, both capped by the configured cluster timeout. Pass the remaining application
+Selection and acquisition have separate timeout budgets, both capped by any positive cluster timeout. Pass the remaining application
 deadline when claiming if intervening application work must count toward a total deadline. A selection is not a lease and needs no cleanup;
 it holds neither capacity nor a live-connection guarantee. If you are ready to borrow immediately, the combined claim
 can reconsider another pool when a competing borrower takes the available connection first.
@@ -477,7 +477,7 @@ The immutable list contains each captured registration once. The load balancer c
 Available alternatives come before busy ones. Ordering those alternatives leaves the shared load-balancing position
 alone. Later registrations stay outside this list. A claim through a retired selection fails even if the same key
 has been registered again.
-Selections reserve no capacity and need no closing. Each claim has its own budget, capped by the cluster timeout; pass
+Selections reserve no capacity and need no closing. Each claim has its own budget, capped by any positive cluster timeout; pass
 the remaining application budget if the complete operation must fit one deadline.
 
 ## Observing connections and pausing automatic top-up

@@ -144,7 +144,7 @@ public class SmtpConnectionPoolClustered<ClusterKey> extends ResourceClusters<Cl
      * than silently use a replacement.
      * <p>
      * When ready, use {@link SmtpTransportSelection#claimTransport(ClaimOptions)} on a selected destination.
-     * Each claim has its own timeout budget, capped by the cluster timeout; supply the remaining application budget
+     * Each claim has its own timeout budget, capped by any positive cluster timeout. Supply the remaining application budget
      * if selection and acquisition must share a deadline. A selection reserves no capacity and needs no closing.
      * Waiting for a busy pool does not itself establish that its SMTP server is unavailable.
      *
@@ -167,7 +167,8 @@ public class SmtpConnectionPoolClustered<ClusterKey> extends ResourceClusters<Cl
      * <p>
      * The predicate applies to the first choice. If all eligible pools are busy, selection waits within the supplied
      * budget. The returned list still contains every captured registration. If the predicate excludes them all,
-     * selection returns that list without waiting or advancing the load balancer.
+     * selection returns that list without waiting or advancing the load balancer. Run the signal from
+     * {@link #eligibilitySignal(Object)} after updating the state read by the predicate.
      *
      * @param clusterKey the cluster whose registered SMTP destinations should be considered
      * @param options cancellation and timeout controls for selection
@@ -180,7 +181,7 @@ public class SmtpConnectionPoolClustered<ClusterKey> extends ResourceClusters<Cl
             final Predicate<Session> eligible) throws InterruptedException {
         final List<ResourcePoolSelection<Session, SessionTransport>> candidates = selectPoolCandidates(clusterKey, options, eligible);
         if (candidates == null) {
-            throw new IllegalStateException("Timed out selecting SMTP destinations; no connection was borrowed");
+            throw selectionTimeout();
         }
         final List<SmtpTransportSelection> selections = new ArrayList<>();
         for (final ResourcePoolSelection<Session, SessionTransport> candidate : candidates) {
@@ -208,6 +209,27 @@ public class SmtpConnectionPoolClustered<ClusterKey> extends ResourceClusters<Cl
     }
 
     /**
+     * Choose one SMTP server from those your application currently allows. For example, a dispatcher
+     * can exclude servers undergoing maintenance while the rest keep sending. If all permitted servers
+     * are busy, selection waits for room. Set the cluster's claim timeout to zero for a single check.
+     * <p>
+     * When a server comes back into service, run the signal from {@link #eligibilitySignal(Object)}
+     * so waiting callers can consider it immediately. Only an actual claim opens or borrows a connection.
+     *
+     * @param clusterKey the cluster in which to select an SMTP server
+     * @param options the caller's timeout and cancellation controls
+     * @param eligible which registered Sessions may serve this request. Keep this check quick and side-effect free.
+     * @return the selected destination
+     * @throws IllegalStateException if selection times out or no registered destination qualifies
+     * @throws InterruptedException if selection is interrupted
+     * @since 5.1.0
+     */
+    public SmtpTransportSelection selectTransportFromCluster(final ClusterKey clusterKey, final ClaimOptions options,
+            final Predicate<Session> eligible) throws InterruptedException {
+        return selectionOrThrow(selectPoolFromCluster(clusterKey, options, eligible));
+    }
+
+    /**
      * Addressed counterpart of {@link #selectTransportFromCluster(Object)}: selects an already registered Session without
      * borrowing a connection or advancing the cluster's load balancer. If you are ready to borrow immediately, use
      * {@link #claimTransport(ResourceKey)} instead.
@@ -224,8 +246,13 @@ public class SmtpConnectionPoolClustered<ClusterKey> extends ResourceClusters<Cl
 
     private static SmtpTransportSelection selectionOrThrow(final ResourcePoolSelection<Session, SessionTransport> selected) {
         if (selected == null) {
-            throw new IllegalStateException("Timed out selecting an SMTP destination; no connection was borrowed");
+            throw selectionTimeout();
         }
         return new SmtpTransportSelection(selected);
+    }
+
+    private static IllegalStateException selectionTimeout() {
+        return new IllegalStateException("Timed out waiting for an available SMTP transport during destination selection. "
+                + "No connection was borrowed.");
     }
 }

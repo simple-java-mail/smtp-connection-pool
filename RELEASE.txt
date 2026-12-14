@@ -3,6 +3,12 @@ https://github.com/simple-java-mail/smtp-connection-pool
 
 RELEASE NOTES SMTP Connection Pool
 
+v5.1.0 (14 December 2026)
+
+- #42: Select one permitted Session and wake callers with eligibilitySignal(...) when a relay becomes eligible again.
+- SmtpTransportSelection.isCurrent() reports whether the original registration is still active.
+- A zero cluster wait allows an available connection to open or be checked within the caller's time budget.
+
 v5.0.0 (13 December 2026)
 
 - #40: Observe SMTP cluster capacity without opening connections. Select among eligible Sessions with room and keep existing selections pinned.

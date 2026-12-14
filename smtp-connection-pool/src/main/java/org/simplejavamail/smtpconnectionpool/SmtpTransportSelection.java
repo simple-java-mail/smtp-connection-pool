@@ -30,6 +30,17 @@ public final class SmtpTransportSelection {
         return selected.hasCapacity();
     }
 
+    /**
+     * Is this Session still registered with its original pool? Check before associating application
+     * settings with this selection if you replace pools while sends are waiting. Retirement can still
+     * happen before you borrow the connection, and a retired selection cannot use its replacement.
+     *
+     * @since 5.1.0
+     */
+    public boolean isCurrent() {
+        return selected.isCurrent();
+    }
+
     /** Returns the selected pool's Session without creating or connecting a transport. */
     @NotNull
     public Session getSession() {
@@ -47,7 +58,8 @@ public final class SmtpTransportSelection {
 
     /**
      * Cancellable acquisition from the original registration. The acquisition budget starts now and is capped by
-     * the cluster timeout; selecting and intervening application work do not consume it. Supply a remaining timeout
+     * any positive cluster timeout. A zero cluster wait tries once for a place and leaves the caller's budget
+     * available for connection setup. Supply a remaining timeout
      * here to keep everything within one application deadline. Timeout throws {@link IllegalStateException},
      * cancellation throws {@link java.util.concurrent.CancellationException}; no failover is attempted.
      */

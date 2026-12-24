@@ -57,7 +57,9 @@ public interface TransportConnectionObserver {
      * Associates physical connection setup with the claim that requested it. The context's opaque identity survives
      * narrowed budgets, so integrations can distinguish overlapping callers without thread-local state. Background
      * allocation and legacy uncontrolled claims have no context. The default invokes the original two-argument
-     * callback, preserving existing observers. Do not retain the Session, transport or context after settlement.
+     * callback, preserving existing observers. If a controlled claim stops during this callback, the pool reports
+     * {@link Attempt#abandoned()} without starting the connection. Do not retain the Session, transport or context
+     * after settlement.
      *
      * @param session the SMTP configuration used by this attempt
      * @param transport the provider transport about to be connected; do not retain it
@@ -86,7 +88,11 @@ public interface TransportConnectionObserver {
          */
         default void failed(final Throwable failure) { }
 
-        /** The claim was cancelled, interrupted or timed out during setup; do not count this alone as an SMTP outage. */
+        /**
+         * The caller stopped waiting during setup. Cancellation, interruption and timeout can all cause this.
+         * If a controlled claim has already observed an interrupt, handling it here cannot revive the claim.
+         * An abandoned attempt alone tells you nothing about the health of the server.
+         */
         default void abandoned() { }
     }
 }

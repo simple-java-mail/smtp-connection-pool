@@ -48,7 +48,7 @@ final class OAuth2TokenSource {
         final Object token;
         try {
             token = provider.get();
-        } catch (RuntimeException failure) {
+        } catch (Exception failure) {
             throw new TransportHandlingException("The OAuth2 token provider failed while obtaining an access token", failure);
         }
         if (!(token instanceof String) || ((String) token).trim().isEmpty()) {

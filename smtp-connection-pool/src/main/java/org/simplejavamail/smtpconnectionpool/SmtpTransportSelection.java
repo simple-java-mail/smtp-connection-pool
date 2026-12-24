@@ -6,6 +6,9 @@ import org.bbottema.genericobjectpool.ClaimOptions;
 import org.bbottema.genericobjectpool.AllocationContext;
 import org.jetbrains.annotations.NotNull;
 
+import java.util.Optional;
+import java.util.concurrent.TimeoutException;
+
 import static org.simplejavamail.smtpconnectionpool.SmtpTransportLease.leaseOrThrow;
 
 /**
@@ -45,6 +48,47 @@ public final class SmtpTransportSelection {
     @NotNull
     public Session getSession() {
         return selected.getPoolKey();
+    }
+
+    /**
+     * Try to borrow from the relay you chose. Say you prepared a message for this Session and another
+     * sender got the last connection. You can now defer the job instead of waiting for that sender.
+     * Opening a connection or checking an idle one still takes time and can fail.
+     *
+     * @return an exclusive lease to release or invalidate, or empty if the selected pool is full
+     * @throws TimeoutException if the acquisition budget expires
+     * @throws InterruptedException if interrupted
+     */
+    @NotNull
+    public Optional<SmtpTransportLease> tryClaimTransport(@NotNull final ClaimOptions options)
+            throws InterruptedException, TimeoutException {
+        return selected.tryClaim(options).map(SmtpTransportLease::new);
+    }
+
+    /**
+     * Continue an acquisition that another layer started. Like {@link #tryClaimTransport(ClaimOptions)},
+     * this skips waiting for a place and preserves cancellation. Connection observers see the original claim identity.
+     *
+     * @return an exclusive lease, or empty if the selected pool is full
+     * @throws TimeoutException if the remaining budget expires
+     * @throws InterruptedException if interrupted
+     */
+    @NotNull
+    public Optional<SmtpTransportLease> tryClaimTransportWithContext(@NotNull final AllocationContext context)
+            throws InterruptedException, TimeoutException {
+        return selected.tryClaimWithContext(context).map(SmtpTransportLease::new);
+    }
+
+    /**
+     * Wait for room at this relay without opening or borrowing a connection. Use this when another step,
+     * such as obtaining permission to send, must happen before you borrow. A competing sender may still win.
+     *
+     * @return true if room was observed, false when the wait expires or a zero-wait cluster is full
+     * @throws IllegalStateException if the selected pool is retired
+     * @throws InterruptedException if interrupted
+     */
+    public boolean awaitCapacity(@NotNull final ClaimOptions options) throws InterruptedException {
+        return selected.awaitCapacity(options);
     }
 
     /**

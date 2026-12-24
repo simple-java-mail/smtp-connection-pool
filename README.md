@@ -96,7 +96,7 @@ The provider module lets Jakarta Mail, Spring, and Camel obtain pooled `Transpor
 <dependency>
     <groupId>org.simplejavamail</groupId>
     <artifactId>smtp-connection-pool</artifactId>
-    <version>5.1.0</version>
+    <version>5.2.0</version>
 </dependency>
 ```
 
@@ -255,6 +255,10 @@ uses `mail.smtp.user`, while SMTPS uses `mail.smtps.user`; a value for an inacti
 Provider URL and mail-wide username fallbacks retain their ordinary meaning. The allocator passes only the current token
 explicitly and does not rewrite the Session's username properties.
 
+If a token supplier throws, the pool closes the transport it was preparing. The
+`TransportHandlingException` keeps the supplier's failure as its cause, including checked
+exceptions thrown by code in other JVM languages. A later claim can open a fresh connection.
+
 ## Path 2: Simple Java Mail `batch-module`
 
 This path is deliberately delivered in Simple Java Mail, not in this repository. [Simple Java Mail #698](https://github.com/bbottema/simple-java-mail/issues/698) added a public callback API in Simple Java Mail 9.3.0 for applications that already create Jakarta Mail messages but want asynchronous execution, clustering, and safe release/invalidate handling without adopting the full `EmailBuilder`/`Mailer` API.
@@ -290,7 +294,7 @@ Add the provider plus a physical Jakarta Mail implementation:
 <dependency>
     <groupId>org.simplejavamail</groupId>
     <artifactId>smtp-connection-pool-jakarta-provider</artifactId>
-    <version>5.1.0</version>
+    <version>5.2.0</version>
 </dependency>
 <dependency>
     <groupId>org.eclipse.angus</groupId>
@@ -328,7 +332,7 @@ Spring uses the same provider by configuring `JavaMailSenderImpl` with protocol 
 <dependency>
     <groupId>org.simplejavamail</groupId>
     <artifactId>smtp-connection-pool-camel</artifactId>
-    <version>5.1.0</version>
+    <version>5.2.0</version>
 </dependency>
 ```
 
@@ -347,7 +351,7 @@ Build the complete project with JDK 21 and Maven. The original pool and Jakarta 
 mvn clean verify
 ```
 
-Verification runs all module tests, the real-server demo smoke tests, SpotBugs, Javadocs, and a checksum-pinned japicmp comparison with the preceding published `4.5.0` library. CircleCI also compiles and tests the original pool plus Jakarta provider on an actual JDK 8. Its JDK 21 release job versions and publishes all public modules together while leaving out the demo.
+Verification runs all module tests, the real-server demo smoke tests, SpotBugs, Javadocs, and a checksum-pinned japicmp comparison with SMTP Connection Pool `5.1.0`. CircleCI also compiles and tests the original pool plus Jakarta provider on an actual JDK 8. Its JDK 21 release job versions and publishes all public modules together while leaving out the demo.
 
 ## Related custom transports
 
@@ -355,10 +359,11 @@ Verification runs all module tests, the real-server demo smoke tests, SpotBugs, 
 
 ## Current release
 
-`5.1.0` (14 December 2026)
+`5.2.0` (24 December 2026)
 
-- [#42](https://github.com/simple-java-mail/smtp-connection-pool/issues/42) lets applications filter a single SMTP destination, wake selectors when relay eligibility changes and check whether a captured registration is still current.
-- Zero pool wait permits immediate acquisition when room is available. The caller's deadline still governs connection setup. Uses [Clustered Object Pool 5.1.0](https://github.com/bbottema/clustered-object-pool/releases/tag/5.1.0) and Generic Object Pool 2.8.0. Core and Jakarta Mail provider retain Java 8 support.
+- [#43](https://github.com/simple-java-mail/smtp-connection-pool/issues/43) lets a dispatcher move to other work while a relay is busy. [Try immediate selection and borrowing](#keep-dispatching-while-a-relay-is-busy) and wait at a selected relay when that is useful.
+- If cancellation, timeout or interruption wins during setup, the pool retires the transport before calling the provider. A failed abort still retires its lease.
+- Uses [Clustered Object Pool 5.2.0](https://github.com/bbottema/clustered-object-pool/releases/tag/5.2.0) and [Generic Object Pool 2.9.0](https://github.com/bbottema/generic-object-pool/releases/tag/2.9.0). Core and the Jakarta provider retain Java 8 support. The Camel adapter requires Java 17.
 
 See [the release history](RELEASE.txt) for earlier releases.
 
@@ -383,7 +388,7 @@ checks that registration.
 Combined claims and cluster-wide selection prefer eligible Sessions with room. When every eligible pool is busy,
 they wait for capacity within the configured budget. If you have a custom load balancer that needs to know which
 Session is the primary even while it is full, use `cycleAvailable(members, available)` to see the full membership
-alongside the Sessions with room. See [Clustered Object Pool 5.1.0](https://github.com/bbottema/clustered-object-pool/releases/tag/5.1.0).
+alongside the Sessions with room. See [Clustered Object Pool 5.2.0](https://github.com/bbottema/clustered-object-pool/releases/tag/5.2.0).
 
 Use `selectTransportCandidates(clusterKey, options, eligible)` to choose where to start when some Sessions are
 temporarily ineligible. For example, prefer a relay whose application-managed cooldown has ended. The predicate
@@ -443,6 +448,38 @@ deadline when claiming if intervening application work must count toward a total
 it holds neither capacity nor a live-connection guarantee. If you are ready to borrow immediately, the combined claim
 can reconsider another pool when a competing borrower takes the available connection first.
 See [#35](https://github.com/simple-java-mail/smtp-connection-pool/issues/35).
+
+## Keep dispatching while a relay is busy
+
+Say your dispatcher has separate queues for invoices and newsletters. It can leave a newsletter queued
+when all its relays are occupied and move on to invoices. Selection and borrowing can each lose a race.
+Check both before taking the job.
+
+```java
+ClaimOptions options = ClaimOptions.withTimeout(5, SECONDS);
+Optional<SmtpTransportSelection> relay = pool.trySelectTransportFromCluster("newsletters", options);
+if (!relay.isPresent()) {
+    return;
+}
+Optional<SmtpTransportLease> available = relay.get().tryClaimTransport(options);
+if (!available.isPresent()) {
+    return;
+}
+try (SmtpTransportLease lease = available.get()) {
+    sendNextNewsletter(lease);
+}
+```
+
+Your `sendNextNewsletter` code handles the job and invalidates the lease on a connection failure.
+Closing a healthy lease returns it to its original pool. The cluster applies its normal strategy. An optional
+third argument to selection can restrict the eligible Sessions. An empty selection means no eligible relay
+has room. An empty claim means the selected pool was full. Neither result represents an SMTP refusal.
+
+Each step gets its own budget. A new connection can still need authentication and an idle connection may need
+a health check. An expired budget throws `java.util.concurrent.TimeoutException`. Cancellation and connection
+failures reach the caller. If you already prepared work for this Session, `relay.get().awaitCapacity(remaining)`
+can wait for room without borrowing. Pass the remaining time to each step and check the claim result again.
+The original registration stays pinned even if another pool later uses the same Session.
 
 ## Considering another SMTP destination
 
@@ -538,8 +575,11 @@ connections, expiration and disposal are unchanged. An allocation already underw
 
 `connectionStarting(...)` runs after credentials are obtained, just before the provider's connect call. Its returned
 `Attempt` receives one result: `connected`, `failed`, or `abandoned` when cancellation, interruption or a timeout ends the
-claim during setup. Abandonment alone is not evidence of an SMTP outage. Reusing an already-connected transport does not
-report another connection attempt; reconnecting it does.
+claim during setup. For example, if the caller cancels a controlled claim while your observer runs, the pool reports
+`abandoned` and skips the provider call. If your observer catches an `InterruptedException` while
+recording an abandonment, the controlled claim still reports the interruption and discards the transport.
+This applies to reconnects too. Abandonment alone says nothing about the health of the SMTP server.
+An already-connected transport can be reused without reporting a new connection attempt.
 
 When you need to associate connection setup with a particular caller, override
 `connectionStarting(Session, Transport, AllocationContext)`. Its context carries the opaque `getClaimIdentity()` from

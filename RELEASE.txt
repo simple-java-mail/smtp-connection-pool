@@ -3,6 +3,19 @@ https://github.com/simple-java-mail/smtp-connection-pool
 
 RELEASE NOTES SMTP Connection Pool
 
+v5.2.0 (24 December 2026)
+
+- #43: Try to select a relay or borrow a transport without waiting for a place. A dispatcher can wait for room on the selected relay separately.
+
+- Check timeout, cancellation and interruption after notifying the setup observer and before
+  calling the provider. Keep interruption visible even if the abandonment observer clears it.
+  The rule applies to opening a transport and reconnecting a reused one.
+
+- Close a new transport when a callback throws an undeclared checked exception. A failed
+  abort still invalidates its lease, keeping the original failure available to the caller.
+
+- Uses Clustered Object Pool 5.2.0 and Generic Object Pool 2.9.0. Core and the Jakarta provider use Java 8. Camel uses Java 17.
+
 v5.1.0 (14 December 2026)
 
 - #42: Select one permitted Session and wake callers with eligibilitySignal(...) when a relay becomes eligible again.

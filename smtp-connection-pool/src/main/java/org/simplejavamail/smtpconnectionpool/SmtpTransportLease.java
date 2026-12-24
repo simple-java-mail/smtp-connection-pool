@@ -148,9 +148,10 @@ public final class SmtpTransportLease implements AutoCloseable {
         }
         try {
             action.run();
-        } catch (RuntimeException | Error abortFailure) {
+        } catch (Throwable abortFailure) {
+            // The state already records INVALIDATED. No later caller can perform this handoff for us.
             invalidateAfterFailure(abortFailure);
-            throw abortFailure;
+            throw TransportHandlingException.propagate("Unable to abort the SMTP transport", abortFailure);
         }
         claimedTransport.invalidate();
         return true;
@@ -159,7 +160,7 @@ public final class SmtpTransportLease implements AutoCloseable {
     private void invalidateAfterFailure(final Throwable primaryFailure) {
         try {
             claimedTransport.invalidate();
-        } catch (RuntimeException | Error invalidationFailure) {
+        } catch (Throwable invalidationFailure) {
             if (primaryFailure != invalidationFailure) {
                 primaryFailure.addSuppressed(invalidationFailure);
             }

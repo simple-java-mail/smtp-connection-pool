@@ -7,11 +7,14 @@ import org.bbottema.clusteredobjectpool.core.ResourcePoolSelection;
 import org.bbottema.clusteredobjectpool.core.api.ResourceKey;
 import org.bbottema.genericobjectpool.ClaimOptions;
 import org.bbottema.genericobjectpool.ExpirationPolicy;
+import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 import java.util.function.Predicate;
 
@@ -196,6 +199,36 @@ public class SmtpConnectionPoolClustered<ClusterKey> extends ResourceClusters<Cl
      */
     public List<SmtpTransportSelection> selectTransportCandidates(final ClusterKey clusterKey) throws InterruptedException {
         return selectTransportCandidates(clusterKey, ClaimOptions.withoutTimeout());
+    }
+
+    /**
+     * Pick a relay without waiting for a connection to come back. For example, a dispatcher can leave its next
+     * job in the outbox when every relay is busy. Selection opens no connection. To borrow only if the selected
+     * relay still has room, use {@link SmtpTransportSelection#tryClaimTransport(ClaimOptions)}.
+     *
+     * @return the selected relay, or empty when the cluster has no room
+     * @throws TimeoutException if the time for inspecting the cluster expires
+     * @throws InterruptedException if interrupted
+     */
+    @NotNull
+    public Optional<SmtpTransportSelection> trySelectTransportFromCluster(final ClusterKey clusterKey,
+            @NotNull final ClaimOptions options) throws InterruptedException, TimeoutException {
+        return trySelectTransportFromCluster(clusterKey, options, session -> true);
+    }
+
+    /**
+     * Restrict the immediate choice to relays your application permits. Keep the predicate quick and free
+     * of side effects, as it runs during load balancing. A missing or empty cluster still fails.
+     *
+     * @return the selected relay, or empty when every relay is busy or excluded
+     * @throws TimeoutException if the selection budget expires
+     * @throws InterruptedException if interrupted
+     */
+    @NotNull
+    public Optional<SmtpTransportSelection> trySelectTransportFromCluster(final ClusterKey clusterKey,
+            @NotNull final ClaimOptions options, @NotNull final Predicate<Session> eligible)
+            throws InterruptedException, TimeoutException {
+        return trySelectPoolFromCluster(clusterKey, options, eligible).map(SmtpTransportSelection::new);
     }
 
     /**

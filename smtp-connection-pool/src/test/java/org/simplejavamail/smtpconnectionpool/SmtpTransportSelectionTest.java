@@ -9,22 +9,263 @@ import org.bbottema.genericobjectpool.util.Timeout;
 import jakarta.mail.Transport;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Properties;
+import java.util.stream.Stream;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class SmtpTransportSelectionTest {
+
+    @Test
+    void aDispatcherCanDeferWhenTheRelayIsBusyAndStillSeeSetupTimeouts() throws Exception {
+        final Session session = registerSession();
+        final AtomicInteger waits = new AtomicInteger();
+        final ClaimOptions options = ClaimOptions.withTimeout(3, SECONDS).onCapacityWait(waits::incrementAndGet);
+        final ClaimOptions expired = ClaimOptions.withTimeout(0, SECONDS);
+        final SmtpTransportSelection selected = pool.trySelectTransportFromCluster("cluster", options).get();
+        assertSame(session, selected.getSession());
+        assertEquals(0, creations.get());
+        try (SmtpTransportLease held = selected.tryClaimTransport(options).get()) {
+            assertSame(session, held.getSession());
+            assertFalse(pool.trySelectTransportFromCluster("cluster", options).isPresent());
+            assertFalse(selected.tryClaimTransportWithContext(options.start()).isPresent());
+            assertThrows(java.util.concurrent.TimeoutException.class, () -> selected.tryClaimTransport(expired));
+            assertThrows(java.util.concurrent.TimeoutException.class, () -> pool.trySelectTransportFromCluster("cluster", expired));
+            assertEquals(0, waits.get());
+        }
+        assertTrue(selected.awaitCapacity(options));
+        assertFalse(pool.trySelectTransportFromCluster("cluster", options, ignored -> false).isPresent());
+        try (SmtpTransportLease next = selected.tryClaimTransport(options).get()) {
+            assertSame(session, next.getSession());
+        }
+        assertEquals(1, creations.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void stoppedSelectionCannotReportBusyOrDiscardAnIdleConnection(final boolean full) throws Exception {
+        registerSession();
+        final SmtpTransportSelection selected = pool.selectTransportFromCluster("cluster");
+        final SmtpTransportLease held = selected.claimTransport();
+        final Transport original = held.getTransport();
+        final ClaimControl cancel = new ClaimControl();
+        final AllocationContext budget = controlledBudget(cancel);
+        doReturn(false).when(budget).isTimedOut();
+        final AtomicBoolean claiming = new AtomicBoolean();
+        // Stop between the generic claim's initial check and its lock handoff.
+        doAnswer(call -> {
+            claiming.set(true);
+            return call.callRealMethod();
+        }).when(budget).onCancellation(any());
+        doAnswer(call -> {
+            final long left = (long) call.callRealMethod();
+            if (claiming.get()) {
+                cancel.requestCancellation();
+            }
+            return left;
+        }).when(budget).getRemainingTime(NANOSECONDS);
+        try {
+            if (!full) {
+                held.release();
+            }
+            assertThrows(CancellationException.class, () -> selected.tryClaimTransportWithContext(budget));
+        } finally {
+            if (held.isActive()) {
+                held.release();
+            }
+        }
+        try (SmtpTransportLease next = selected.claimTransport()) {
+            assertSame(original, next.getTransport());
+        }
+    }
+
+    private static AllocationContext controlledBudget(final ClaimControl cancel) {
+        final AllocationContext budget = spy(ClaimOptions.withTimeout(5, SECONDS).withClaimControl(cancel).start());
+        doReturn(budget).when(budget).limitedTo(any());
+        return budget;
+    }
+
+    static Stream<Arguments> stops() {
+        return Stream.of(CancellationException.class, TimeoutException.class, InterruptedException.class)
+                .flatMap(stop -> Stream.of(Arguments.of(false, false, stop), Arguments.of(false, true, stop),
+                        Arguments.of(true, false, stop), Arguments.of(true, true, stop)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("stops")
+    void observerCanStopAFreshConnectionOrReconnect(final boolean reconnect, final boolean token,
+                                                     final Class<? extends Exception> expected) throws Exception {
+        final ClaimControl cancel = new ClaimControl();
+        final AllocationContext budget = controlledBudget(cancel);
+        final AtomicBoolean stopping = new AtomicBoolean();
+        final TransportConnectionObserver.Attempt observation = mock(TransportConnectionObserver.Attempt.class);
+        final SmtpClusterConfig<String> config = SmtpClaimCancellationTest.configuration(false);
+        config.withTransportConnectionObserver(new TransportConnectionObserver() {
+            @Override
+            public Attempt connectionStarting(final Session session, final Transport transport, final AllocationContext context) {
+                if (!stopping.get()) {
+                    return Attempt.NONE;
+                }
+                if (expected == TimeoutException.class) {
+                    doReturn(true).when(budget).isTimedOut();
+                } else if (expected == InterruptedException.class) {
+                    Thread.currentThread().interrupt();
+                } else {
+                    cancel.requestCancellation();
+                }
+                return observation;
+            }
+        });
+
+        final SmtpConnectionPoolClustered<String> cluster = new SmtpConnectionPoolClustered<>(config);
+        final Session session = mock(Session.class);
+        final Transport transport = mock(Transport.class);
+        final Properties properties = new Properties();
+        if (token) {
+            properties.setProperty(SmtpConnectionPool.OAUTH2_TOKEN_PROPERTY, "test");
+        }
+        when(session.getProperties()).thenReturn(properties);
+        when(session.getTransport()).thenReturn(transport);
+        try {
+            cluster.registerResourcePool(new ResourceClusterAndPoolKey<>("test", session));
+            final SmtpTransportSelection selected = cluster.selectTransportFromCluster("test");
+            if (reconnect) {
+                // isConnected() stays false, so reuse requires a second connect.
+                selected.claimTransport().release();
+                if (token) {
+                    verify(transport).connect(null, "test");
+                } else {
+                    verify(transport).connect();
+                }
+                clearInvocations(transport);
+            }
+            stopping.set(true);
+            assertThrows(expected, () -> selected.tryClaimTransportWithContext(budget));
+            verify(observation).abandoned();
+            verify(observation, never()).connected();
+            verify(observation, never()).failed(any());
+            verify(transport, never()).connect();
+            verify(transport, never()).connect(any(), any());
+            verify(transport).close();
+            assertTrue(selected.hasCapacity());
+        } finally {
+            cluster.shutDown().get(5, SECONDS);
+        }
+    }
+
+    static Stream<Arguments> interruptedNotifications() {
+        return Stream.of(false, true).flatMap(reconnect -> Stream.of(false, true).flatMap(token ->
+                Stream.of(false, true).flatMap(afterConnect -> Stream.of(false, true)
+                        .map(throwAfterWait -> Arguments.of(reconnect, token, afterConnect, throwAfterWait)))));
+    }
+
+    @ParameterizedTest
+    @MethodSource("interruptedNotifications")
+    void abandoningSetupIsFinalEvenIfTheObserverClearsTheInterrupt(final boolean reconnect, final boolean token,
+            final boolean afterConnect, final boolean throwAfterWait) throws Exception {
+        final Session session = mock(Session.class);
+        final Transport transport = mock(Transport.class);
+        final Transport replacement = mock(Transport.class);
+        final Properties properties = new Properties();
+        if (token) {
+            properties.setProperty(SmtpConnectionPool.OAUTH2_TOKEN_PROPERTY, "test");
+        }
+        when(session.getProperties()).thenReturn(properties);
+        when(session.getTransport()).thenReturn(transport, replacement);
+
+        final AtomicBoolean stopping = new AtomicBoolean();
+        final TransportConnectionObserver.Attempt observation = mock(TransportConnectionObserver.Attempt.class);
+        final AtomicInteger consumed = new AtomicInteger();
+        doAnswer(call -> {
+            try {
+                new CountDownLatch(0).await();
+            } catch (InterruptedException stopped) {
+                consumed.incrementAndGet();
+            }
+            if (throwAfterWait) {
+                throw new IllegalStateException("observation failed");
+            }
+            return null;
+        }).when(observation).abandoned();
+        final SmtpClusterConfig<String> config = SmtpClaimCancellationTest.configuration(false);
+        config.withTransportConnectionObserver(new TransportConnectionObserver() {
+            @Override
+            public Attempt connectionStarting(final Session selected, final Transport connection, final AllocationContext context) {
+                if (!stopping.get()) {
+                    return Attempt.NONE;
+                }
+                if (!afterConnect) {
+                    Thread.currentThread().interrupt();
+                }
+                return observation;
+            }
+        });
+        final SmtpConnectionPoolClustered<String> cluster = new SmtpConnectionPoolClustered<>(config);
+        try {
+            cluster.registerResourcePool(new ResourceClusterAndPoolKey<>("test", session));
+            final SmtpTransportSelection selected = cluster.selectTransportFromCluster("test");
+            if (reconnect) {
+                selected.claimTransport().release();
+                clearInvocations(transport);
+            }
+            if (afterConnect) {
+                final Transport provider = doAnswer(call -> {
+                    Thread.currentThread().interrupt();
+                    return null;
+                }).when(transport);
+                if (token) {
+                    provider.connect(null, "test");
+                } else {
+                    provider.connect();
+                }
+            }
+            stopping.set(true);
+            assertThrows(InterruptedException.class, () -> selected.tryClaimTransport(ClaimOptions.withTimeout(5, SECONDS))
+                    .ifPresent(SmtpTransportLease::release));
+            assertEquals(1, consumed.get());
+            verify(observation).abandoned();
+            verify(observation, never()).connected();
+            verify(observation, never()).failed(any());
+            verify(transport, org.mockito.Mockito.times(afterConnect && !token ? 1 : 0)).connect();
+            verify(transport, org.mockito.Mockito.times(afterConnect && token ? 1 : 0)).connect(null, "test");
+            verify(transport).close();
+            stopping.set(false);
+            try (SmtpTransportLease next = selected.claimTransport(ClaimOptions.withTimeout(5, SECONDS))) {
+                assertSame(replacement, next.getTransport());
+            }
+        } finally {
+            Thread.interrupted();
+            cluster.shutDown().get(5, SECONDS);
+        }
+    }
 
     @Test
     void zeroClusterWaitStillAllowsOneConnectionAttemptAndImmediateReuse() throws Exception {
@@ -63,10 +304,10 @@ class SmtpTransportSelectionTest {
         final ClaimOptions options = ClaimOptions.withTimeout(1, SECONDS);
         final SmtpTransportSelection selected = pool.selectTransportFromCluster("cluster", options, session -> session != first);
         assertSame(second, selected.getSession());
-        assertEquals(true, selected.isCurrent());
+        assertTrue(selected.isCurrent());
         pool.shutdownPool(second).get(5, SECONDS);
         pool.registerResourcePool(new ResourceClusterAndPoolKey<>("cluster", second));
-        assertEquals(false, selected.isCurrent());
+        assertFalse(selected.isCurrent());
         assertThrows(IllegalStateException.class, () -> pool.selectTransportFromCluster("cluster", options, session -> false));
         assertEquals(0, creations.get());
     }
@@ -112,18 +353,18 @@ class SmtpTransportSelectionTest {
         final Session second = registerSession();
         final AtomicInteger signals = new AtomicInteger();
         try (AutoCloseable ignored = pool.onCapacityChange("cluster", signals::incrementAndGet)) {
-            assertEquals(true, pool.hasCapacity("cluster"));
+            assertTrue(pool.hasCapacity("cluster"));
             assertEquals(0, creations.get());
             final SmtpTransportSelection pinned = pool.selectTransportFromCluster("cluster");
             assertSame(first, pinned.getSession());
             try (SmtpTransportLease held = pinned.claimTransport()) {
-                assertEquals(false, pinned.hasCapacity());
-                assertEquals(true, pool.hasCapacity("cluster"));
+                assertFalse(pinned.hasCapacity());
+                assertTrue(pool.hasCapacity("cluster"));
                 assertSame(second, pool.selectTransportFromCluster("cluster").getSession());
                 assertSame(second, pool.selectTransportFromCluster("cluster").getSession());
                 assertEquals(1, creations.get());
             }
-            assertEquals(true, pinned.hasCapacity());
+            assertTrue(pinned.hasCapacity());
             assertEquals(1, signals.get());
         }
     }

@@ -75,9 +75,10 @@ class TransportAllocator extends Allocator<SessionTransport> {
 				checkCancellation(context);
 				return prepared;
 			}
-		} catch (RuntimeException | Error preparationFailure) {
+		} catch (Throwable preparationFailure) {
+			// Until preparation returns, this method is the only owner that can close the transport.
 			closeAfterFailedPreparation(transport, preparationFailure);
-			throw preparationFailure;
+			throw TransportHandlingException.propagate("Unable to prepare the SMTP transport", preparationFailure);
 		}
 	}
 
@@ -126,6 +127,11 @@ class TransportAllocator extends Allocator<SessionTransport> {
 		}
 		LOGGER.trace("opening transport connection...");
 		final TransportConnectionObserver.Attempt observation = startObservation(transport, context);
+		// The observer can outlast the claim. Leave disposal and the caller's stop reason
+		// with the same owners as a stop during credential lookup.
+		if (context != null && reportAbandonment(observation, context)) {
+			return;
+		}
 		try {
 			if (oauth2Token != null) {
 				// The selected provider resolves its username normally; only the refreshed token is explicit.
@@ -134,32 +140,45 @@ class TransportAllocator extends Allocator<SessionTransport> {
 				transport.connect();
 			}
 		} catch (MessagingException failure) {
-			notifyObservation(() -> reportConnectionFailure(observation, failure, context));
+			reportConnectionFailure(observation, failure, context);
 			throw new SmtpConnectionException(failure);
-		} catch (RuntimeException | Error failure) {
-			notifyObservation(() -> reportConnectionFailure(observation, failure, context));
-			throw failure;
+		} catch (Throwable failure) {
+			reportConnectionFailure(observation, failure, context);
+			throw TransportHandlingException.propagate("SMTP provider failed during connection setup", failure);
 		}
-		notifyObservation(isAbandoned(context) ? observation::abandoned : observation::connected);
+		if (!reportAbandonment(observation, context)) {
+			notifyObservation(observation::connected);
+		}
 	}
 
 	private static void reportConnectionFailure(final TransportConnectionObserver.Attempt observation, final Throwable failure,
 			final AllocationContext context) {
-		if (isAbandoned(context)) {
-			observation.abandoned();
-		} else {
-			observation.failed(failure);
+		if (!reportAbandonment(observation, context)) {
+			notifyObservation(() -> observation.failed(failure));
 		}
 	}
 
-	private static boolean isAbandoned(final AllocationContext context) {
-		return Thread.currentThread().isInterrupted() || context != null && (context.isCancellationRequested() || context.isTimedOut());
+	private static boolean reportAbandonment(final TransportConnectionObserver.Attempt observation, final AllocationContext context) {
+		final boolean interrupted = Thread.currentThread().isInterrupted();
+		if (!interrupted && (context == null || !context.isCancellationRequested() && !context.isTimedOut())) {
+			return false;
+		}
+		try {
+			notifyObservation(observation::abandoned);
+		} finally {
+			// A callback can consume the interrupt. The controlled claim still needs it
+			// at handoff to discard the transport and report InterruptedException.
+			if (interrupted && context != null) {
+				Thread.currentThread().interrupt();
+			}
+		}
+		return true;
 	}
 
 	private TransportConnectionObserver.Attempt startObservation(final Transport transport, final AllocationContext context) {
 		try {
 			return requireNonNull(connectionObserver.connectionStarting(session, transport, context), "connection observation");
-		} catch (RuntimeException failure) {
+		} catch (Exception failure) {
 			LOGGER.warn("Connection observation could not start; leaving the connection result unchanged", failure);
 			return TransportConnectionObserver.Attempt.NONE;
 		}
@@ -168,7 +187,7 @@ class TransportAllocator extends Allocator<SessionTransport> {
 	private static void notifyObservation(final Runnable notification) {
 		try {
 			notification.run();
-		} catch (RuntimeException failure) {
+		} catch (Exception failure) {
 			LOGGER.warn("Connection observation failed; leaving the connection result unchanged", failure);
 		}
 	}
@@ -188,7 +207,7 @@ class TransportAllocator extends Allocator<SessionTransport> {
 	private static void closeAfterFailedPreparation(final Transport transport, final Throwable primaryFailure) {
 		try {
 			transport.close();
-		} catch (MessagingException | RuntimeException | Error cleanupFailure) {
+		} catch (Throwable cleanupFailure) {
 			if (cleanupFailure != primaryFailure) {
 				primaryFailure.addSuppressed(cleanupFailure);
 			}
